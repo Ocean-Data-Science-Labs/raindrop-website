@@ -62,6 +62,7 @@ form.addEventListener("submit", async (e) => {
   }
   enter.disabled = true;
   enter.textContent = "Sending…";
+  await findTyped();
   try {
     await send(form);
   } catch (err) {
@@ -95,6 +96,7 @@ const list = document.getElementById("address-list");
 let session = null, sessionStart = 0, sessionCalls = 0;
 let suggestions = [], active = -1, typingTimer, latestCall = 0;
 let filled = null; // the address whose coordinates are in Lat and Lon, while they're ours rather than typed
+const MAPBOX_WAIT_MS = 5000;
 
 function sessionToken() {
   if (!session || sessionCalls >= 30 || Date.now() - sessionStart > 170000) {
@@ -106,7 +108,8 @@ function sessionToken() {
 
 async function mapbox(path, params) {
   const query = new URLSearchParams({access_token: MAPBOX_TOKEN, ...params});
-  const response = await fetch(`https://api.mapbox.com/autofill/v1/${path}?${query}`);
+  const signal = AbortSignal.timeout ? AbortSignal.timeout(MAPBOX_WAIT_MS) : undefined;  // Safari 16+
+  const response = await fetch(`https://api.mapbox.com/autofill/v1/${path}?${query}`, {signal});
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   return response.json();
 }
@@ -150,13 +153,13 @@ async function suggest(text) {
   }
 }
 
-async function pick(i) {
-  const chosen = suggestions[i];
+// Put a suggestion's address and its coordinates in the boxes
+async function fill(chosen) {
   show([]);
-  address.value = shortAddress(chosen);
   try {
     const found = await mapbox(`retrieve/${encodeURIComponent(chosen.action.id)}`, {session_token: session});
     const [lon, lat] = found.features[0].geometry.coordinates;
+    address.value = shortAddress(chosen);
     form.lat.value = lat.toFixed(5);
     form.lon.value = lon.toFixed(5);
     filled = address.value;
@@ -164,7 +167,40 @@ async function pick(i) {
   } catch (err) {
     console.warn("address lookup:", err); // the address alone is enough; we look it up by hand
   }
-  session = null; // a chosen address ends the session
+  session = null; // a filled address ends the session
+}
+
+async function pick(i) {
+  const chosen = suggestions[i];
+  address.value = shortAddress(chosen);
+  await fill(chosen);
+}
+
+// An address typed in full and sent without choosing from the list (Enter, or the phone keyboard's Go) used to arrive
+// with no Lat and Lon, and the farm waited for its point to be set by hand (a Grantville farm, 3 Dec 2026). So before
+// sending, the finder looks the typed address up, and fills the point only when it is sure: Mapbox matched the
+// number, the street and the town or postcode, to a real address point (not one estimated along the road), and only
+// one suggestion does. Anything less sure is sent as typed, as before.
+const EXACT = ["rooftop", "parcel", "point"];
+function sure(s) {
+  const m = s.match_code || {};
+  return EXACT.includes(s.accuracy) && m.address_number === "matched" && m.street === "matched"
+    && (m.place === "matched" || m.postcode === "matched");
+}
+
+async function findTyped() {
+  const text = address.value.trim();
+  if (text.length < 3 || form.lat.value.trim() || form.lon.value.trim()) return;
+  clearTimeout(typingTimer);
+  latestCall += 1; // a search still on its way no longer opens the list
+  try {
+    const found = await mapbox(`suggest/${encodeURIComponent(text)}`,
+      {session_token: sessionToken(), country: "au", language: "en", limit: 5});
+    const matches = (found.suggestions || []).filter(sure);
+    if (matches.length === 1) await fill(matches[0]);
+  } catch (err) {
+    console.warn("address search:", err); // sent as typed
+  }
 }
 
 address.addEventListener("input", () => {
